@@ -4,7 +4,7 @@ Independent firmware project for the existing STM32F439ZI / NUCLEO-F439ZI
 two-motor platform. The project keeps the GoBILDA 1x20A PWM outputs and adds
 front-range stopping, GPS waypoint following, and a compass heading source.
 
-The SparkFun GPS board is assumed to be the **GPS-21834 SAM-M10Q Qwiic**. It
+The SparkFun GPS board is assumed to be the **GPS-21834 SAM-M8Q Qwiic**. It
 communicates through the u-blox DDC/I2C interface and provides NMEA sentences;
 this project reads those sentences directly rather than depending on SparkFun's
 Arduino-only GNSS wrapper.
@@ -15,7 +15,7 @@ Arduino-only GNSS wrapper.
 | --- | --- | --- |
 | Motor 1 controller signal (left) | PA6 / TIM3_CH1 | 50 Hz PWM output |
 | Motor 2 controller signal (right) | PA5 / TIM2_CH1 | 50 Hz PWM output; PA7 is no longer used |
-| Qwiic SDA | PB9 / I2C1_SDA | VL53L1X, SAM-M10Q, and ICM-20948 share the bus |
+| Qwiic SDA | PB9 / I2C1_SDA | VL53L1X, SAM-M8Q, and ICM-20948 share the bus |
 | Qwiic SCL | PB8 / I2C1_SCL | 100 kHz; use 3.3 V logic and a common ground |
 | DFR0154 LCD SDA/SCL | PB9 / PB8 | 20x4 I2C LCD, address `0x20` |
 | CN1 USB serial TX | PD8 / USART3_TX | ST-LINK virtual COM port |
@@ -29,7 +29,7 @@ Arduino-only GNSS wrapper.
 
 Connect each sensor breakout's Qwiic connector to the same SDA/SCL/power/GND
 bus, and verify the breakouts are configured for 3.3 V. Expected I2C addresses
-are DFR0154 LCD `0x20`, VL53L1X `0x29`, SAM-M10Q `0x42`, and ICM-20948 `0x69`.
+are DFR0154 LCD `0x20`, VL53L1X `0x29`, SAM-M8Q `0x42`, and ICM-20948 `0x69`.
 The LCD mirrors serial output on its 20x4 display, showing the most recent
 four lines. Do not connect a motor battery supply to the Nucleo's 3.3 V rail.
 The motor controller signal grounds and Nucleo ground must be common.
@@ -187,7 +187,7 @@ is also available. The original `2motor_pwm_buttons` project is not modified.
 
 - [SparkFun ICM-20948 Arduino Library](https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary) — its portable C driver is compiled directly.
 - [Pololu VL53L1X ST API port](https://github.com/pololu/vl53l1x-st-api-arduino) — the ST C ranging API is compiled with this project's I2C/timing platform layer.
-- [SparkFun u-blox GNSS v3](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3) — reference for the SAM-M10Q; the firmware reads its standard NMEA DDC stream directly.
+- [SparkFun u-blox GNSS v3](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3) — reference for the SAM-M8Q; the firmware reads its standard NMEA DDC stream directly.
 
 The two compiled libraries are checked out under `lib/`; see `lib/README.md`
 for their exact revisions and license locations.
