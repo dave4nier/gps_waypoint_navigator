@@ -1,0 +1,26 @@
+{
+  "name": "gps_waypoint_navigator",
+  "configurations": [
+    {
+      "name": "Debug",
+      "type": "Executable",
+      "output_filename": "gps_waypoint_navigator",
+      "mcu": "STM32F439ZIT6",
+      "board": "NUCLEO-F439ZI",
+      "toolchain_type": "CLANG",
+      "toolchain_prefix": "",
+      "sources": [
+        { "path": "Src/main.c" },
+        { "path": "Src/board.c" },
+        { "path": "Src/navigation.c" },
+        { "path": "Src/sensors.c" },
+        { "path": "Src/vl53l1_platform.c" },
+        { "path": "Src/startup_stm32f439xx.S" },
+        { "path": "Src/syscall.c" },
+        { "path": "Src/sysmem.c" }
+      ]
+    }
+  ],
+  "source_ide": "CMake",
+  "languages": ["C", "ASM"]
+}
