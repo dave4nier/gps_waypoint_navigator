@@ -27,6 +27,7 @@
 #define IMU_CAL_SAMPLE_MS       20U
 #define IMU_CAL_LED_PERIOD_MS   250U
 #define MAX_LINE_LENGTH        112U
+#define BLE_COMMAND_IDLE_MS     100U
 
 typedef enum
 {
@@ -103,6 +104,14 @@ static bool test_calibration_override;
 static char command_line[MAX_LINE_LENGTH + 1U];
 static uint8_t command_length;
 static bool command_overflow;
+static char ble_command_line[MAX_LINE_LENGTH + 1U];
+static uint8_t ble_command_length;
+static bool ble_command_overflow;
+static uint32_t ble_last_rx_ms;
+static bool ble_ready_reported;
+static bool remote_drive_active;
+static int16_t remote_left_percent;
+static int16_t remote_right_percent;
 static bool sensors_available;
 static imu_calibration_mode_t imu_calibration_mode;
 static bool imu_calibration_complete;
@@ -113,6 +122,8 @@ static void start_imu_calibration(void);
 static void begin_compass_calibration(void);
 static void finish_compass_calibration(void);
 static void navigation_start(void);
+static bool process_manual_drive_command(char *line);
+static void poll_ble_commands(void);
 
 /* Central predicates keep start interlocks and status indicators consistent. */
 static bool imu_calibration_is_complete(void)
@@ -508,6 +519,7 @@ static void print_guidance(void)
 static void stop_navigation(void)
 {
     board_motors_stop();
+    remote_drive_active = false;
     nav_state = NAV_READY;
     waypoint_entry_mode = WAYPOINT_ENTRY_IDLE;
     sensor_recovery_failure = SENSOR_FAILURE_NONE;
@@ -528,6 +540,7 @@ static void start_test_mode(bool simulate_calibration)
     }
     test_mode_state = TEST_MODE_WAIT_POSITION;
     test_calibration_override = simulate_calibration;
+    remote_drive_active = false;
     gps.fix_valid = false;
     board_motors_set_speed_limit(10);
     board_motors_stop();
@@ -583,6 +596,7 @@ static void stop_test_mode(void)
     }
     test_mode_state = TEST_MODE_OFF;
     test_calibration_override = false;
+    remote_drive_active = false;
     gps.fix_valid = false;
     board_motors_set_speed_limit(100);
     board_motors_stop();
@@ -665,6 +679,15 @@ static void process_command(char *line)
     while ((*line == ' ') || (*line == '\t'))
     {
         ++line;
+    }
+    if ((strcmp(line, "STOP") == 0) || (strcmp(line, "S") == 0))
+    {
+        stop_navigation();
+        return;
+    }
+    if (process_manual_drive_command(line))
+    {
+        return;
     }
     if (strcmp(line, "TEST OFF") == 0)
     {
@@ -769,18 +792,17 @@ static void process_command(char *line)
         waypoint_count = 0U;
         current_waypoint = 0U;
         nav_state = NAV_READY;
+        remote_drive_active = false;
         sensor_recovery_failure = SENSOR_FAILURE_NONE;
         board_motors_stop();
         board_uart_write("Waypoint list cleared.\n");
     }
-    else if (strcmp(line, "STOP") == 0)
-    {
-        stop_navigation();
-    }
     else if (strcmp(line, "HELP") == 0)
     {
         board_uart_write("ADD <lat>,<lon> | LIST | STATUS | GUIDE | TEST [CAL] | ACK | TEST OFF\n");
-        board_uart_write("SCAN | CLEAR | STOP | HELP\n");
+        board_uart_write("DRIVE <left>,<right> | FORWARD [0-100] | REVERSE [0-100]\n");
+        board_uart_write("LEFT [0-100] | RIGHT [0-100] | SCAN | CLEAR | STOP | HELP\n");
+        board_uart_write("BLE buttons: F/B/L/R drive; S stops navigation.\n");
         board_uart_write("B1 or keypad D starts route; hold B1 or keypad B calibrates.\n");
         board_uart_write("Keypad A=status C=waypoint 1=STOP; *=decimal D=sign in entry.\n");
         board_uart_write("Indoor test: TEST [CAL], enter lat,lon, ACK; TEST OFF exits.\n");
@@ -834,6 +856,247 @@ static void poll_serial_commands(void)
     }
 }
 
+static bool parse_drive_speed(const char *arguments, int16_t *speed)
+{
+    char *end;
+    long parsed;
+
+    while ((*arguments == ' ') || (*arguments == '\t'))
+    {
+        ++arguments;
+    }
+    if (*arguments == '\0')
+    {
+        *speed = 100;
+        return true;
+    }
+    parsed = strtol(arguments, &end, 10);
+    while ((*end == ' ') || (*end == '\t'))
+    {
+        ++end;
+    }
+    if ((end == arguments) || (*end != '\0') || (parsed < 0L) ||
+        (parsed > 100L))
+    {
+        return false;
+    }
+    *speed = (int16_t)parsed;
+    return true;
+}
+
+static bool parse_drive_pair(char *arguments, int16_t *left, int16_t *right)
+{
+    char *cursor = arguments;
+    char *end;
+    long parsed_left;
+    long parsed_right;
+
+    while ((*cursor == ' ') || (*cursor == '\t'))
+    {
+        ++cursor;
+    }
+    parsed_left = strtol(cursor, &end, 10);
+    if (end == cursor)
+    {
+        return false;
+    }
+    cursor = end;
+    while ((*cursor == ' ') || (*cursor == '\t'))
+    {
+        ++cursor;
+    }
+    if (*cursor++ != ',')
+    {
+        return false;
+    }
+    while ((*cursor == ' ') || (*cursor == '\t'))
+    {
+        ++cursor;
+    }
+    parsed_right = strtol(cursor, &end, 10);
+    if (end == cursor)
+    {
+        return false;
+    }
+    cursor = end;
+    while ((*cursor == ' ') || (*cursor == '\t'))
+    {
+        ++cursor;
+    }
+    if ((*cursor != '\0') || (parsed_left < -100L) ||
+        (parsed_left > 100L) || (parsed_right < -100L) ||
+        (parsed_right > 100L))
+    {
+        return false;
+    }
+    *left = (int16_t)parsed_left;
+    *right = (int16_t)parsed_right;
+    return true;
+}
+
+static bool request_manual_drive(int16_t left, int16_t right)
+{
+    if ((nav_state != NAV_READY) ||
+        (imu_calibration_mode != IMU_CAL_IDLE) ||
+        (waypoint_entry_mode != WAYPOINT_ENTRY_IDLE) ||
+        ((test_mode_state != TEST_MODE_OFF) &&
+         (test_mode_state != TEST_MODE_READY)))
+    {
+        board_uart_write("Manual drive requires idle navigation and completed setup.\n");
+        return false;
+    }
+    remote_left_percent = left;
+    remote_right_percent = right;
+    remote_drive_active = true;
+    board_motors_set(left, right);
+    return true;
+}
+
+static bool process_manual_drive_command(char *line)
+{
+    const char *arguments = NULL;
+    int16_t speed;
+    int16_t left;
+    int16_t right;
+
+    if ((strcmp(line, "FORWARD") == 0) ||
+        (strncmp(line, "FORWARD ", 8U) == 0) || (strcmp(line, "F") == 0))
+    {
+        arguments = (strcmp(line, "FORWARD") == 0 || strcmp(line, "F") == 0)
+                        ? "" : line + 8U;
+        if (!parse_drive_speed(arguments, &speed))
+        {
+            board_uart_write("Use: FORWARD [0-100]\n");
+            return true;
+        }
+        left = speed;
+        right = speed;
+    }
+    else if ((strcmp(line, "REVERSE") == 0) ||
+             (strncmp(line, "REVERSE ", 8U) == 0) || (strcmp(line, "B") == 0))
+    {
+        arguments = (strcmp(line, "REVERSE") == 0 || strcmp(line, "B") == 0)
+                        ? "" : line + 8U;
+        if (!parse_drive_speed(arguments, &speed))
+        {
+            board_uart_write("Use: REVERSE [0-100]\n");
+            return true;
+        }
+        left = (int16_t)-speed;
+        right = (int16_t)-speed;
+    }
+    else if ((strcmp(line, "LEFT") == 0) ||
+             (strncmp(line, "LEFT ", 5U) == 0) || (strcmp(line, "L") == 0))
+    {
+        arguments = (strcmp(line, "LEFT") == 0 || strcmp(line, "L") == 0)
+                        ? "" : line + 5U;
+        if (!parse_drive_speed(arguments, &speed))
+        {
+            board_uart_write("Use: LEFT [0-100]\n");
+            return true;
+        }
+        left = (int16_t)-speed;
+        right = speed;
+    }
+    else if ((strcmp(line, "RIGHT") == 0) ||
+             (strncmp(line, "RIGHT ", 6U) == 0) || (strcmp(line, "R") == 0))
+    {
+        arguments = (strcmp(line, "RIGHT") == 0 || strcmp(line, "R") == 0)
+                        ? "" : line + 6U;
+        if (!parse_drive_speed(arguments, &speed))
+        {
+            board_uart_write("Use: RIGHT [0-100]\n");
+            return true;
+        }
+        left = speed;
+        right = (int16_t)-speed;
+    }
+    else if (strncmp(line, "DRIVE ", 6U) == 0)
+    {
+        if (!parse_drive_pair(line + 6U, &left, &right))
+        {
+            board_uart_write("Use: DRIVE <-100..100>,<-100..100>\n");
+            return true;
+        }
+    }
+    else
+    {
+        return false;
+    }
+
+    if (request_manual_drive(left, right))
+    {
+        board_uart_write("Manual motor command accepted.\n");
+    }
+    return true;
+}
+
+static void poll_ble_commands(void)
+{
+    char value;
+    uint32_t now;
+
+    if (!board_ble_is_ready())
+    {
+        return;
+    }
+    if (board_ble_take_overrun())
+    {
+        ble_command_length = 0U;
+        ble_command_overflow = false;
+        board_uart_write("BLE RX overflow; retry command.\n");
+        return;
+    }
+
+    while (board_ble_read_char(&value))
+    {
+        ble_last_rx_ms = board_millis();
+        if ((value == '\r') || (value == '\n'))
+        {
+            if (ble_command_overflow)
+            {
+                board_uart_write("BLE command too long; discarded.\n");
+            }
+            else if (ble_command_length > 0U)
+            {
+                ble_command_line[ble_command_length] = '\0';
+                process_command(ble_command_line);
+            }
+            ble_command_length = 0U;
+            ble_command_overflow = false;
+        }
+        else if (!ble_command_overflow)
+        {
+            if (ble_command_length < MAX_LINE_LENGTH)
+            {
+                ble_command_line[ble_command_length++] = value;
+            }
+            else
+            {
+                ble_command_overflow = true;
+                ble_command_length = 0U;
+            }
+        }
+    }
+
+    now = board_millis();
+    if (((ble_command_length > 0U) || ble_command_overflow) &&
+        ((uint32_t)(now - ble_last_rx_ms) >= BLE_COMMAND_IDLE_MS))
+    {
+        if (ble_command_overflow)
+        {
+            board_uart_write("BLE command too long; discarded.\n");
+        }
+        else
+        {
+            ble_command_line[ble_command_length] = '\0';
+            process_command(ble_command_line);
+        }
+        ble_command_length = 0U;
+        ble_command_overflow = false;
+    }
+}
+
 /* Starting a route is gated by waypoint, calibration/test acknowledgement,
  * and current data from all required sensors. */
 static void navigation_start(void)
@@ -869,6 +1132,7 @@ static void navigation_start(void)
         return;
     }
     board_motors_stop();
+    remote_drive_active = false;
     current_waypoint = 0U;
     nav_state = NAV_RUNNING;
     obstacle_clear_since_ms = 0U;
@@ -898,6 +1162,7 @@ static void start_imu_calibration(void)
         return;
     }
     board_motors_stop();
+    remote_drive_active = false;
     imu_calibration_mode = IMU_CAL_STATIONARY;
     imu_calibration_complete = false;
     last_imu_cal_sample_ms = board_millis();
@@ -1150,6 +1415,15 @@ static void manual_drive(void)
     {
         right = pressed[2] ? 100 : -100;
     }
+    if (pressed[0] || pressed[1] || pressed[2] || pressed[3])
+    {
+        remote_drive_active = false;
+    }
+    if (remote_drive_active)
+    {
+        board_motors_set(remote_left_percent, remote_right_percent);
+        return;
+    }
     board_motors_set(left, right);
 }
 
@@ -1306,6 +1580,7 @@ int main(void)
     board_init();
     board_uart_write("\nGPS Waypoint Navigator ready.\n");
     board_uart_write("CN1 USB serial: ADD <latitude>,<longitude> (up to five), LIST, STATUS, SCAN, CLEAR, STOP.\n");
+    board_uart_write("BlueSMiRF v2 UART: PA9 TX / PA10 RX, 115200 baud; BLE setup runs in background.\n");
     board_uart_write("B1 or keypad D starts route; hold B1 or keypad B calibrates.\n");
     board_uart_write("Keypad A=status C=waypoint 1=STOP; *=decimal D=sign in entry.\n");
 
@@ -1329,7 +1604,18 @@ int main(void)
     {
         uint32_t now = board_millis();
 
+        board_ble_configure_poll();
+        if (board_ble_take_config_error())
+        {
+            board_uart_write("BlueSMiRF BLE setup failed; check UART wiring and module firmware.\n");
+        }
+        if (board_ble_is_ready() && !ble_ready_reported)
+        {
+            ble_ready_reported = true;
+            board_uart_write("BlueSMiRF BLE ready. Send HELP for commands.\n");
+        }
         poll_serial_commands();
+        poll_ble_commands();
         if (test_mode_state >= TEST_MODE_WAIT_ACK)
         {
             gps.latitude_deg = test_latitude_deg;

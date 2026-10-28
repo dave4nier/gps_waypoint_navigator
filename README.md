@@ -20,6 +20,9 @@ Arduino-only GNSS wrapper.
 | DFR0154 LCD SDA/SCL | PB9 / PB8 | 20x4 I2C LCD, address `0x20` |
 | CN1 USB serial TX | PD8 / USART3_TX | ST-LINK virtual COM port |
 | CN1 USB serial RX | PD9 / USART3_RX | ST-LINK virtual COM port |
+| MCU USART1_TX | PA9 | Connect to BlueSMiRF RXI; 115200 baud |
+| MCU USART1_RX | PA10 | Connect to BlueSMiRF TXO; 115200 baud |
+| BlueSMiRF v2 power/GND | 3.3–5 V and GND | Common ground; keep this UART separate from CN1 |
 | Navigation start | PC13 / B1 user button | Active high; press once after entering the route |
 | 4x4 keypad rows 1-4 | PG9, PG14, PF15, PE13 | Jameco 27899-JVP row pins in order |
 | 4x4 keypad columns 1-4 | PF14, PE11, PE9, PF13 | Jameco 27899-JVP column pins in order; internal pull-ups enabled |
@@ -133,6 +136,32 @@ and strong sunlight can still hide obstacles.
 6. The rover proceeds in order, treating a waypoint as reached within 4 m.
    On reaching the last waypoint it immediately writes 1500 us neutral pulses
    to both motor controllers and enters the completed state.
+
+## BLE control
+
+Connect the BlueSMiRF v2 UART pins as shown above and use the iPhone app
+**BLE Controller – Arduino ESP32** to scan for the BlueSMiRF and connect. The
+firmware configures the module for BLE with `AT-BluetoothType=1`, saves the
+setting, and shortens its command-mode delay for later starts. The module
+blocks AT command mode for 60 seconds after a factory reset, so initial
+configuration can take up to a minute; the USB serial terminal remains usable
+during setup. After configuration, BLE is ready shortly after power-up.
+
+The app's custom buttons can send the same commands as the USB serial terminal.
+Commands can end with a newline or be sent as a complete BLE write. For
+example, configure buttons to send `FORWARD`, `REVERSE`, `LEFT`, `RIGHT`, and
+`STOP`. The direction commands default to 100%; an optional percentage can
+limit speed, such as `FORWARD 35`. `DRIVE <left>,<right>` provides independent
+signed control for both motors, e.g. `DRIVE 100,-100`. Motor commands are
+accepted only while navigation is idle, honor the TEST-mode speed limit, and
+remain active until another drive command or `STOP`; provide a STOP button in
+the app. `STOP` aborts navigation and neutralizes both motors. All existing
+terminal commands (`ADD`, `LIST`, `STATUS`, `GUIDE`, `SCAN`, `CLEAR`, `STOP`,
+`TEST [CAL]`, `ACK`, `TEST OFF`, and `HELP`) are also accepted over BLE, with
+their output returned to the app and USB terminal.
+
+The BLE connection uses the BlueSMiRF v2's UART bridge, not the board's CN1
+virtual COM port. Do not connect its UART pins to PD8/PD9.
 
 The existing four direction buttons remain available in idle mode. They are
 disabled after a route is started or completed; `STOP` returns to manual/idle

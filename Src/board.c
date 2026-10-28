@@ -1,5 +1,7 @@
 #include "board.h"
 
+#include <string.h>
+
 /* Direct register access keeps the board support layer independent of a HAL. */
 #define REG32(address) (*(volatile uint32_t *)(address))
 
@@ -16,9 +18,11 @@
 #define TIM5_BASE      0x40000C00UL
 #define I2C1_BASE      0x40005400UL
 #define USART3_BASE    0x40004800UL
+#define USART1_BASE    0x40011000UL
 #define NVIC_ISER1     REG32(0xE000E104UL)
 #define LCD_I2C_ADDRESS 0x20U
 #define UART_RX_BUFFER_SIZE 128U
+#define BLE_RX_BUFFER_SIZE 128U
 #define LCD_COLUMNS     20U
 #define LCD_ROWS        4U
 #define LCD_RS          (1UL << 0)
@@ -27,6 +31,7 @@
 
 #define RCC_AHB1ENR    REG32(RCC_BASE + 0x30UL)
 #define RCC_APB1ENR    REG32(RCC_BASE + 0x40UL)
+#define RCC_APB2ENR    REG32(RCC_BASE + 0x44UL)
 
 #define GPIO_MODER(base)   REG32((base) + 0x00UL)
 #define GPIO_OTYPER(base)  REG32((base) + 0x04UL)
@@ -58,6 +63,11 @@
 #define USART_BRR          REG32(USART3_BASE + 0x08UL)
 #define USART_CR1          REG32(USART3_BASE + 0x0CUL)
 
+#define BLE_USART_SR       REG32(USART1_BASE + 0x00UL)
+#define BLE_USART_DR       REG32(USART1_BASE + 0x04UL)
+#define BLE_USART_BRR      REG32(USART1_BASE + 0x08UL)
+#define BLE_USART_CR1      REG32(USART1_BASE + 0x0CUL)
+
 #define BUTTON_DEBOUNCE_US 20000U
 #define I2C_TIMEOUT_US     10000U
 #define NEUTRAL_PULSE_US   1500U
@@ -65,6 +75,27 @@
 #define MAX_PULSE_US       2000U
 #define SPEED_STEP_PERCENT 2
 #define REVERSE_PAUSE_US   250000U
+#define BLE_FIRST_COMMAND_DELAY_MS 1500U
+#define BLE_COMMAND_RETRY_MS       60000U
+#define BLE_COMMAND_TIMEOUT_MS     1500U
+#define BLE_REBOOT_SETTLE_MS       2000U
+#define BLE_RESPONSE_LINE_SIZE    64U
+
+typedef enum
+{
+    BLE_CONFIG_WAIT_FIRST_ATTEMPT,
+    BLE_CONFIG_WAIT_RETRY,
+    BLE_CONFIG_WAIT_COMMAND_MODE,
+    BLE_CONFIG_QUERY_TYPE,
+    BLE_CONFIG_SET_TYPE,
+    BLE_CONFIG_QUERY_COMMAND_TIME,
+    BLE_CONFIG_SET_COMMAND_TIME,
+    BLE_CONFIG_SAVE,
+    BLE_CONFIG_EXIT,
+    BLE_CONFIG_REBOOT,
+    BLE_CONFIG_READY,
+    BLE_CONFIG_FAILED
+} ble_config_state_t;
 
 /* Debounce history and target/ramp state are owned by this low-level module. */
 typedef struct
@@ -92,6 +123,21 @@ static volatile uint8_t uart_rx_buffer[UART_RX_BUFFER_SIZE];
 static volatile uint8_t uart_rx_head;
 static volatile uint8_t uart_rx_tail;
 static volatile bool uart_rx_overrun;
+static volatile uint8_t ble_rx_buffer[BLE_RX_BUFFER_SIZE];
+static volatile uint8_t ble_rx_head;
+static volatile uint8_t ble_rx_tail;
+static volatile bool ble_rx_overrun;
+static ble_config_state_t ble_config_state = BLE_CONFIG_WAIT_FIRST_ATTEMPT;
+static uint32_t ble_config_started_ms;
+static uint32_t ble_config_deadline_ms;
+static bool ble_config_late_attempt;
+static bool ble_config_changed;
+static uint8_t ble_config_type_value;
+static bool ble_config_command_time_is_short;
+static bool ble_ready;
+static bool ble_config_error;
+static char ble_response_line[BLE_RESPONSE_LINE_SIZE];
+static uint8_t ble_response_length;
 static char lcd_text[LCD_ROWS][LCD_COLUMNS];
 static char lcd_shown[LCD_ROWS][LCD_COLUMNS];
 static uint8_t lcd_column;
@@ -301,6 +347,22 @@ static void uart_tx_char(char value)
     USART_DR = (uint8_t)value;
 }
 
+static void ble_uart_tx_char(char value)
+{
+    while ((BLE_USART_SR & (1UL << 7)) == 0U)
+    {
+    }
+    BLE_USART_DR = (uint8_t)value;
+}
+
+static void ble_uart_write_raw(const char *text)
+{
+    while (*text != '\0')
+    {
+        ble_uart_tx_char(*text++);
+    }
+}
+
 void USART3_IRQHandler(void)
 {
     uint32_t status = USART_SR;
@@ -322,6 +384,271 @@ void USART3_IRQHandler(void)
             uart_rx_overrun = true;
         }
     }
+}
+
+void USART1_IRQHandler(void)
+{
+    uint32_t status = BLE_USART_SR;
+    uint8_t value = (uint8_t)BLE_USART_DR;
+    if ((status & (1UL << 3)) != 0U)
+    {
+        ble_rx_overrun = true;
+    }
+    if ((status & (1UL << 5)) != 0U)
+    {
+        uint8_t next = (uint8_t)((ble_rx_head + 1U) & (BLE_RX_BUFFER_SIZE - 1U));
+        if (next != ble_rx_tail)
+        {
+            ble_rx_buffer[ble_rx_head] = value;
+            ble_rx_head = next;
+        }
+        else
+        {
+            ble_rx_overrun = true;
+        }
+    }
+}
+
+static void ble_config_send_command(const char *command,
+                                   ble_config_state_t next_state)
+{
+    ble_response_length = 0U;
+    ble_response_line[0] = '\0';
+    ble_uart_write_raw(command);
+    ble_uart_write_raw("\r");
+    ble_config_state = next_state;
+    ble_config_deadline_ms = board_millis() + BLE_COMMAND_TIMEOUT_MS;
+}
+
+static void ble_config_send_entry(void)
+{
+    ble_response_length = 0U;
+    ble_response_line[0] = '\0';
+    ble_uart_write_raw("$$$");
+    ble_config_state = BLE_CONFIG_WAIT_COMMAND_MODE;
+    ble_config_deadline_ms = board_millis() + BLE_COMMAND_TIMEOUT_MS;
+}
+
+static void ble_config_fail(void)
+{
+    ble_config_state = BLE_CONFIG_FAILED;
+    ble_config_error = true;
+    ble_uart_write_raw("ATX\r");
+}
+
+static void ble_config_mark_ready(void)
+{
+    ble_response_length = 0U;
+    ble_response_line[0] = '\0';
+    ble_rx_tail = ble_rx_head;
+    ble_rx_overrun = false;
+    ble_config_state = BLE_CONFIG_READY;
+    ble_ready = true;
+}
+
+static void ble_config_handle_line(const char *line)
+{
+    if (ble_config_state == BLE_CONFIG_WAIT_COMMAND_MODE)
+    {
+        if (strcmp(line, "OK") == 0)
+        {
+            ble_config_send_command("AT-BluetoothType",
+                                    BLE_CONFIG_QUERY_TYPE);
+        }
+    }
+    else if (ble_config_state == BLE_CONFIG_QUERY_TYPE)
+    {
+        if ((strcmp(line, "0") == 0) || (strcmp(line, "1") == 0) ||
+            (strcmp(line, "2") == 0))
+        {
+            ble_config_type_value = (uint8_t)(line[0] - '0');
+        }
+        else if (strcmp(line, "OK") == 0)
+        {
+            if (ble_config_type_value == 1U)
+            {
+                ble_config_send_command("AT-MaxCommandTimeMs",
+                                        BLE_CONFIG_QUERY_COMMAND_TIME);
+            }
+            else
+            {
+                ble_config_changed = true;
+                ble_config_send_command("AT-BluetoothType=1",
+                                        BLE_CONFIG_SET_TYPE);
+            }
+        }
+    }
+    else if (ble_config_state == BLE_CONFIG_SET_TYPE)
+    {
+        if (strcmp(line, "OK") == 0)
+        {
+            ble_config_send_command("AT-MaxCommandTimeMs=1000",
+                                    BLE_CONFIG_SET_COMMAND_TIME);
+        }
+    }
+    else if (ble_config_state == BLE_CONFIG_QUERY_COMMAND_TIME)
+    {
+        if ((line[0] >= '0') && (line[0] <= '9'))
+        {
+            ble_config_command_time_is_short =
+                (strcmp(line, "1000") == 0);
+        }
+        else if (strcmp(line, "OK") == 0)
+        {
+            if (ble_config_command_time_is_short)
+            {
+                ble_config_send_command(ble_config_changed ? "ATW" : "ATX",
+                                        ble_config_changed ? BLE_CONFIG_SAVE :
+                                                             BLE_CONFIG_EXIT);
+            }
+            else
+            {
+                ble_config_changed = true;
+                ble_config_send_command("AT-MaxCommandTimeMs=1000",
+                                        BLE_CONFIG_SET_COMMAND_TIME);
+            }
+        }
+    }
+    else if (ble_config_state == BLE_CONFIG_SET_COMMAND_TIME)
+    {
+        if (strcmp(line, "OK") == 0)
+        {
+            ble_config_send_command("ATW", BLE_CONFIG_SAVE);
+        }
+    }
+    else if (ble_config_state == BLE_CONFIG_SAVE)
+    {
+        if (strcmp(line, "OK") == 0)
+        {
+            ble_response_length = 0U;
+            ble_uart_write_raw("ATZ\r");
+            ble_config_state = BLE_CONFIG_REBOOT;
+            ble_config_deadline_ms = board_millis() + BLE_REBOOT_SETTLE_MS;
+        }
+    }
+    else if (ble_config_state == BLE_CONFIG_EXIT)
+    {
+        if ((strcmp(line, "OK") == 0) || (strcmp(line, "EXIT") == 0))
+        {
+            ble_config_mark_ready();
+        }
+    }
+}
+
+void board_ble_configure_poll(void)
+{
+    uint32_t now = board_millis();
+    char value;
+
+    while (board_ble_read_char(&value))
+    {
+        if ((value == '\r') || (value == '\n'))
+        {
+            if (ble_response_length > 0U)
+            {
+                ble_response_line[ble_response_length] = '\0';
+                ble_config_handle_line(ble_response_line);
+                ble_response_length = 0U;
+            }
+        }
+        else if (ble_response_length < (BLE_RESPONSE_LINE_SIZE - 1U))
+        {
+            ble_response_line[ble_response_length++] = value;
+        }
+        else
+        {
+            ble_response_length = 0U;
+        }
+    }
+
+    if (ble_config_state == BLE_CONFIG_WAIT_FIRST_ATTEMPT)
+    {
+        if ((uint32_t)(now - ble_config_started_ms) >=
+            BLE_FIRST_COMMAND_DELAY_MS)
+        {
+            ble_config_late_attempt = false;
+            ble_config_send_entry();
+        }
+    }
+    else if (ble_config_state == BLE_CONFIG_WAIT_RETRY)
+    {
+        if ((uint32_t)(now - ble_config_started_ms) >= BLE_COMMAND_RETRY_MS)
+        {
+            ble_config_late_attempt = true;
+            ble_config_send_entry();
+        }
+    }
+    else if ((ble_config_state == BLE_CONFIG_WAIT_COMMAND_MODE) ||
+             (ble_config_state == BLE_CONFIG_QUERY_TYPE) ||
+             (ble_config_state == BLE_CONFIG_SET_TYPE) ||
+             (ble_config_state == BLE_CONFIG_QUERY_COMMAND_TIME) ||
+             (ble_config_state == BLE_CONFIG_SET_COMMAND_TIME) ||
+             (ble_config_state == BLE_CONFIG_SAVE))
+    {
+        if ((int32_t)(now - ble_config_deadline_ms) >= 0)
+        {
+            if (ble_config_state == BLE_CONFIG_WAIT_COMMAND_MODE &&
+                !ble_config_late_attempt)
+            {
+                ble_config_state = BLE_CONFIG_WAIT_RETRY;
+            }
+            else
+            {
+                ble_config_fail();
+            }
+        }
+    }
+    else if ((ble_config_state == BLE_CONFIG_EXIT) &&
+             ((int32_t)(now - ble_config_deadline_ms) >= 0))
+    {
+        ble_config_mark_ready();
+    }
+    else if ((ble_config_state == BLE_CONFIG_REBOOT) &&
+             ((int32_t)(now - ble_config_deadline_ms) >= 0))
+    {
+        ble_config_mark_ready();
+    }
+}
+
+bool board_ble_is_ready(void)
+{
+    return ble_ready;
+}
+
+bool board_ble_take_config_error(void)
+{
+    bool error = ble_config_error;
+    ble_config_error = false;
+    return error;
+}
+
+bool board_ble_read_char(char *value)
+{
+    uint8_t tail = ble_rx_tail;
+    if (tail == ble_rx_head)
+    {
+        return false;
+    }
+    *value = (char)ble_rx_buffer[tail];
+    ble_rx_tail = (uint8_t)((tail + 1U) & (BLE_RX_BUFFER_SIZE - 1U));
+    return true;
+}
+
+bool board_ble_take_overrun(void)
+{
+    uint32_t primask;
+    bool overrun;
+
+    __asm volatile ("mrs %0, primask" : "=r" (primask));
+    __asm volatile ("cpsid i" ::: "memory");
+    overrun = ble_rx_overrun;
+    if (overrun)
+    {
+        ble_rx_overrun = false;
+        ble_rx_tail = ble_rx_head;
+    }
+    __asm volatile ("msr primask, %0" :: "r" (primask) : "memory");
+    return overrun;
 }
 
 void SystemInit(void)
@@ -635,6 +962,10 @@ bool board_i2c_read(uint8_t address, const uint8_t *prefix, size_t prefix_length
 void board_uart_write_char(char value)
 {
     uart_tx_char(value);
+    if (ble_ready)
+    {
+        ble_uart_tx_char(value);
+    }
     lcd_accept_char(value);
     lcd_refresh();
 }
@@ -646,8 +977,16 @@ void board_uart_write(const char *text)
         if (*text == '\n')
         {
             uart_tx_char('\r');
+            if (ble_ready)
+            {
+                ble_uart_tx_char('\r');
+            }
         }
         uart_tx_char(*text);
+        if (ble_ready)
+        {
+            ble_uart_tx_char(*text);
+        }
         lcd_accept_char(*text++);
     }
     lcd_refresh();
@@ -1000,7 +1339,20 @@ void board_init(void)
     USART_CR1 = 0U;
     USART_BRR = 0x008BUL;
     USART_CR1 = (1UL << 13) | (1UL << 5) | (1UL << 3) | (1UL << 2);
-    NVIC_ISER1 = 1UL << 7;
+
+    RCC_APB2ENR |= 1UL << 4;
+    (void)RCC_APB2ENR;
+    GPIO_MODER(GPIOA_BASE) =
+        (GPIO_MODER(GPIOA_BASE) & ~((3UL << 18) | (3UL << 20))) |
+        (2UL << 18) | (2UL << 20);
+    GPIO_AFRH(GPIOA_BASE) =
+        (GPIO_AFRH(GPIOA_BASE) & ~((0xFUL << 4) | (0xFUL << 8))) |
+        (7UL << 4) | (7UL << 8);
+    BLE_USART_CR1 = 0U;
+    BLE_USART_BRR = 0x008BUL;
+    BLE_USART_CR1 = (1UL << 13) | (1UL << 5) | (1UL << 3) | (1UL << 2);
+    NVIC_ISER1 = (1UL << 5) | (1UL << 7);
+    ble_config_started_ms = board_millis();
 
     I2C_CR1 = 0U;
     I2C_CR2 = 16U;

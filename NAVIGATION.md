@@ -73,6 +73,24 @@ When navigation is idle (`NAV_READY`), the four manual controls command each
 motor independently at +100%, -100%, or 0%. With no direction button pressed,
 the target for each motor is 0%.
 
+The USB serial and BLE command interfaces also support direct manual control
+while navigation is idle:
+
+| Command | Motor 1 (left) | Motor 2 (right) |
+| --- | ---: | ---: |
+| `FORWARD [percent]` | `+percent` | `+percent` |
+| `REVERSE [percent]` | `-percent` | `-percent` |
+| `LEFT [percent]` | `-percent` | `+percent` |
+| `RIGHT [percent]` | `+percent` | `-percent` |
+| `DRIVE <left>,<right>` | Signed value -100..100 | Signed value -100..100 |
+
+Omitted direction-command percentages default to 100. A remote motor command
+stays active until another drive command or `STOP`; the physical direction
+buttons take priority and cancel the remote command. Motor commands are
+rejected while navigation, calibration, or waypoint entry is active, and they
+continue to honor the 10% TEST-mode limit. `STOP` immediately neutralizes the
+motors and returns navigation to idle.
+
 ## Range behavior
 
 - At 1000 mm or closer, navigation immediately stops both motors and enters
