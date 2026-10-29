@@ -121,6 +121,7 @@ static uint32_t last_imu_cal_led_ms;
 static void start_imu_calibration(void);
 static void begin_compass_calibration(void);
 static void finish_compass_calibration(void);
+static void keypad_calibration_action(void);
 static void navigation_start(void);
 static bool process_manual_drive_command(char *line);
 static void poll_ble_commands(void);
@@ -604,6 +605,32 @@ static void stop_test_mode(void)
     board_lcd_show("TEST MODE OFF", NULL, NULL, NULL);
 }
 
+static void keypad_calibration_action(void)
+{
+    if (waypoint_entry_mode != WAYPOINT_ENTRY_IDLE)
+    {
+        waypoint_entry_mode = WAYPOINT_ENTRY_IDLE;
+        board_uart_write("Waypoint entry cancelled.\n");
+        start_imu_calibration();
+    }
+    else if (imu_calibration_mode == IMU_CAL_WAIT_COMPASS)
+    {
+        begin_compass_calibration();
+    }
+    else if (imu_calibration_mode == IMU_CAL_COMPASS)
+    {
+        finish_compass_calibration();
+    }
+    else if (imu_calibration_mode == IMU_CAL_STATIONARY)
+    {
+        board_uart_write("Stationary IMU capture is still in progress.\n");
+    }
+    else
+    {
+        start_imu_calibration();
+    }
+}
+
 /* Operator interfaces translate keypad events and serial lines into shared
  * commands; state-specific input is handled before general commands. */
 static void poll_keypad(void)
@@ -627,9 +654,7 @@ static void poll_keypad(void)
         }
         else if (key == 'B')
         {
-            waypoint_entry_mode = WAYPOINT_ENTRY_IDLE;
-            board_uart_write("Waypoint entry cancelled.\n");
-            start_imu_calibration();
+            keypad_calibration_action();
         }
         else
         {
@@ -651,22 +676,7 @@ static void poll_keypad(void)
     }
     else if (key == 'B')
     {
-        if (imu_calibration_mode == IMU_CAL_WAIT_COMPASS)
-        {
-            begin_compass_calibration();
-        }
-        else if (imu_calibration_mode == IMU_CAL_COMPASS)
-        {
-            finish_compass_calibration();
-        }
-        else if (imu_calibration_mode == IMU_CAL_STATIONARY)
-        {
-            board_uart_write("Stationary IMU capture is still in progress.\n");
-        }
-        else
-        {
-            start_imu_calibration();
-        }
+        keypad_calibration_action();
     }
     else if (key == 'C')
     {
@@ -683,6 +693,16 @@ static void process_command(char *line)
     if ((strcmp(line, "STOP") == 0) || (strcmp(line, "S") == 0))
     {
         stop_navigation();
+        return;
+    }
+    if (strcmp(line, "START") == 0)
+    {
+        navigation_start();
+        return;
+    }
+    if (strcmp(line, "CALIBRATE") == 0)
+    {
+        keypad_calibration_action();
         return;
     }
     if (process_manual_drive_command(line))
@@ -802,6 +822,8 @@ static void process_command(char *line)
         board_uart_write("ADD <lat>,<lon> | LIST | STATUS | GUIDE | TEST [CAL] | ACK | TEST OFF\n");
         board_uart_write("DRIVE <left>,<right> | FORWARD [0-100] | REVERSE [0-100]\n");
         board_uart_write("LEFT [0-100] | RIGHT [0-100] | SCAN | CLEAR | STOP | HELP\n");
+        board_uart_write("FASTER / SLOWER adjusts active manual drive by 5%.\n");
+        board_uart_write("CALIBRATE maps to keypad B; START maps to keypad D.\n");
         board_uart_write("BLE buttons: F/B/L/R drive; S stops navigation.\n");
         board_uart_write("B1 or keypad D starts route; hold B1 or keypad B calibrates.\n");
         board_uart_write("Keypad A=status C=waypoint 1=STOP; *=decimal D=sign in entry.\n");
@@ -952,14 +974,57 @@ static bool request_manual_drive(int16_t left, int16_t right)
     return true;
 }
 
+static int16_t adjust_drive_speed(int16_t value, bool increase)
+{
+    int16_t magnitude = (value < 0) ? (int16_t)-value : value;
+
+    if (increase)
+    {
+        if (magnitude < 100)
+        {
+            magnitude = (magnitude > 95) ? 100 :
+                        (int16_t)(magnitude + 5);
+        }
+    }
+    else if (magnitude > 0)
+    {
+        magnitude = (magnitude < 5) ? 0 :
+                    (int16_t)(magnitude - 5);
+    }
+
+    return (value < 0) ? (int16_t)-magnitude : magnitude;
+}
+
 static bool process_manual_drive_command(char *line)
 {
     const char *arguments = NULL;
+    bool increase_speed;
     int16_t speed;
     int16_t left;
     int16_t right;
 
-    if ((strcmp(line, "FORWARD") == 0) ||
+    if ((strcmp(line, "FASTER") == 0) || (strcmp(line, "SLOWER") == 0))
+    {
+        increase_speed = (strcmp(line, "FASTER") == 0);
+        if (!remote_drive_active ||
+            ((remote_left_percent == 0) && (remote_right_percent == 0)))
+        {
+            board_uart_write("Start a nonzero manual drive command before adjusting speed.\n");
+            return true;
+        }
+        left = adjust_drive_speed(remote_left_percent, increase_speed);
+        right = adjust_drive_speed(remote_right_percent, increase_speed);
+        if (request_manual_drive(left, right))
+        {
+            char output[64];
+            (void)snprintf(output, sizeof(output),
+                           "Manual speed adjusted: left %d%%, right %d%%.\n",
+                           (int)left, (int)right);
+            board_uart_write(output);
+        }
+        return true;
+    }
+    else if ((strcmp(line, "FORWARD") == 0) ||
         (strncmp(line, "FORWARD ", 8U) == 0) || (strcmp(line, "F") == 0))
     {
         arguments = (strcmp(line, "FORWARD") == 0 || strcmp(line, "F") == 0)
@@ -1101,6 +1166,11 @@ static void poll_ble_commands(void)
  * and current data from all required sensors. */
 static void navigation_start(void)
 {
+    if (waypoint_entry_mode != WAYPOINT_ENTRY_IDLE)
+    {
+        board_uart_write("Finish or cancel waypoint entry before starting navigation.\n");
+        return;
+    }
     if ((test_mode_state != TEST_MODE_OFF) &&
         (test_mode_state != TEST_MODE_READY))
     {
@@ -1607,12 +1677,12 @@ int main(void)
         board_ble_configure_poll();
         if (board_ble_take_config_error())
         {
-            board_uart_write("BlueSMiRF BLE setup failed; check UART wiring and module firmware.\n");
+            board_uart_write("BlueSMiRF AT setup did not respond; using the module's current mode. Check UART wiring if BLE commands do not work.\n");
         }
         if (board_ble_is_ready() && !ble_ready_reported)
         {
             ble_ready_reported = true;
-            board_uart_write("BlueSMiRF BLE ready. Send HELP for commands.\n");
+            board_uart_write("BlueSMiRF UART active. Send HELP over BLE for commands.\n");
         }
         poll_serial_commands();
         poll_ble_commands();

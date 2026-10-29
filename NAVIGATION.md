@@ -85,11 +85,23 @@ while navigation is idle:
 | `DRIVE <left>,<right>` | Signed value -100..100 | Signed value -100..100 |
 
 Omitted direction-command percentages default to 100. A remote motor command
-stays active until another drive command or `STOP`; the physical direction
-buttons take priority and cancel the remote command. Motor commands are
-rejected while navigation, calibration, or waypoint entry is active, and they
-continue to honor the 10% TEST-mode limit. `STOP` immediately neutralizes the
-motors and returns navigation to idle.
+stays active until another drive command or `STOP`. `FASTER` and `SLOWER`
+adjust each nonzero motor's magnitude by 5 percentage points while preserving
+its direction, bounded to 0–100%; for example, `FORWARD 50` followed by
+`FASTER` sets both motors to +55%. These adjustments require a nonzero active
+remote drive command. The physical direction buttons take priority and cancel
+the remote command. Motor commands are rejected while navigation, calibration,
+or waypoint entry is active, and they continue to honor the 10% TEST-mode
+limit. `STOP` immediately neutralizes the motors and returns navigation to
+idle. If speed is reduced to 0%, send a direction or `DRIVE` command again
+before increasing speed.
+
+`CALIBRATE` starts or advances the staged IMU calibration just like keypad
+**B**: keep the rover still for the stationary capture, press/send it again
+when prompted to capture north, then press/send it after a full compass sweep
+to finish. `START` starts the route just like keypad **D**, including waypoint,
+calibration, GPS, compass, and range checks. Both commands are available over
+USB serial and BLE. `START` is refused while waypoint entry is in progress.
 
 ## Range behavior
 

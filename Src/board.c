@@ -75,16 +75,15 @@
 #define MAX_PULSE_US       2000U
 #define SPEED_STEP_PERCENT 2
 #define REVERSE_PAUSE_US   250000U
-#define BLE_FIRST_COMMAND_DELAY_MS 1500U
-#define BLE_COMMAND_RETRY_MS       60000U
+#define BLE_FIRST_COMMAND_DELAY_MS 60000U
 #define BLE_COMMAND_TIMEOUT_MS     1500U
 #define BLE_REBOOT_SETTLE_MS       2000U
+#define BLE_UART_TX_TIMEOUT_US     2000U
 #define BLE_RESPONSE_LINE_SIZE    64U
 
 typedef enum
 {
     BLE_CONFIG_WAIT_FIRST_ATTEMPT,
-    BLE_CONFIG_WAIT_RETRY,
     BLE_CONFIG_WAIT_COMMAND_MODE,
     BLE_CONFIG_QUERY_TYPE,
     BLE_CONFIG_SET_TYPE,
@@ -130,7 +129,6 @@ static volatile bool ble_rx_overrun;
 static ble_config_state_t ble_config_state = BLE_CONFIG_WAIT_FIRST_ATTEMPT;
 static uint32_t ble_config_started_ms;
 static uint32_t ble_config_deadline_ms;
-static bool ble_config_late_attempt;
 static bool ble_config_changed;
 static uint8_t ble_config_type_value;
 static bool ble_config_command_time_is_short;
@@ -144,6 +142,8 @@ static uint8_t lcd_column;
 static uint8_t lcd_row;
 static bool lcd_ready;
 static bool lcd_error;
+
+static void ble_config_fail(void);
 
 /* Keypad wiring and character arrangement are fixed by the board harness. */
 typedef struct
@@ -347,20 +347,31 @@ static void uart_tx_char(char value)
     USART_DR = (uint8_t)value;
 }
 
-static void ble_uart_tx_char(char value)
+static bool ble_uart_tx_char(char value)
 {
+    uint32_t started_us = board_micros();
     while ((BLE_USART_SR & (1UL << 7)) == 0U)
     {
+        if ((uint32_t)(board_micros() - started_us) >=
+            BLE_UART_TX_TIMEOUT_US)
+        {
+            return false;
+        }
     }
     BLE_USART_DR = (uint8_t)value;
+    return true;
 }
 
-static void ble_uart_write_raw(const char *text)
+static bool ble_uart_write_raw(const char *text)
 {
     while (*text != '\0')
     {
-        ble_uart_tx_char(*text++);
+        if (!ble_uart_tx_char(*text++))
+        {
+            return false;
+        }
     }
+    return true;
 }
 
 void USART3_IRQHandler(void)
@@ -414,8 +425,11 @@ static void ble_config_send_command(const char *command,
 {
     ble_response_length = 0U;
     ble_response_line[0] = '\0';
-    ble_uart_write_raw(command);
-    ble_uart_write_raw("\r");
+    if (!ble_uart_write_raw(command) || !ble_uart_write_raw("\r"))
+    {
+        ble_config_fail();
+        return;
+    }
     ble_config_state = next_state;
     ble_config_deadline_ms = board_millis() + BLE_COMMAND_TIMEOUT_MS;
 }
@@ -424,7 +438,11 @@ static void ble_config_send_entry(void)
 {
     ble_response_length = 0U;
     ble_response_line[0] = '\0';
-    ble_uart_write_raw("$$$");
+    if (!ble_uart_write_raw("$$$"))
+    {
+        ble_config_fail();
+        return;
+    }
     ble_config_state = BLE_CONFIG_WAIT_COMMAND_MODE;
     ble_config_deadline_ms = board_millis() + BLE_COMMAND_TIMEOUT_MS;
 }
@@ -433,7 +451,23 @@ static void ble_config_fail(void)
 {
     ble_config_state = BLE_CONFIG_FAILED;
     ble_config_error = true;
-    ble_uart_write_raw("ATX\r");
+    ble_ready = false;
+}
+
+static void ble_config_fallback_to_current_mode(void)
+{
+    ble_config_state = BLE_CONFIG_FAILED;
+    ble_config_error = true;
+    ble_rx_tail = ble_rx_head;
+    ble_rx_overrun = false;
+    ble_ready = true;
+}
+
+static void ble_config_report_line(const char *line)
+{
+    board_uart_write("BlueSMiRF response: ");
+    board_uart_write(line);
+    board_uart_write("\n");
 }
 
 static void ble_config_mark_ready(void)
@@ -521,7 +555,11 @@ static void ble_config_handle_line(const char *line)
         if (strcmp(line, "OK") == 0)
         {
             ble_response_length = 0U;
-            ble_uart_write_raw("ATZ\r");
+            if (!ble_uart_write_raw("ATZ\r"))
+            {
+                ble_config_fail();
+                return;
+            }
             ble_config_state = BLE_CONFIG_REBOOT;
             ble_config_deadline_ms = board_millis() + BLE_REBOOT_SETTLE_MS;
         }
@@ -540,6 +578,12 @@ void board_ble_configure_poll(void)
     uint32_t now = board_millis();
     char value;
 
+    if ((ble_config_state == BLE_CONFIG_READY) ||
+        (ble_config_state == BLE_CONFIG_FAILED))
+    {
+        return;
+    }
+
     while (board_ble_read_char(&value))
     {
         if ((value == '\r') || (value == '\n'))
@@ -547,6 +591,7 @@ void board_ble_configure_poll(void)
             if (ble_response_length > 0U)
             {
                 ble_response_line[ble_response_length] = '\0';
+                ble_config_report_line(ble_response_line);
                 ble_config_handle_line(ble_response_line);
                 ble_response_length = 0U;
             }
@@ -566,15 +611,7 @@ void board_ble_configure_poll(void)
         if ((uint32_t)(now - ble_config_started_ms) >=
             BLE_FIRST_COMMAND_DELAY_MS)
         {
-            ble_config_late_attempt = false;
-            ble_config_send_entry();
-        }
-    }
-    else if (ble_config_state == BLE_CONFIG_WAIT_RETRY)
-    {
-        if ((uint32_t)(now - ble_config_started_ms) >= BLE_COMMAND_RETRY_MS)
-        {
-            ble_config_late_attempt = true;
+            board_uart_write("BlueSMiRF: entering AT command mode.\n");
             ble_config_send_entry();
         }
     }
@@ -587,13 +624,14 @@ void board_ble_configure_poll(void)
     {
         if ((int32_t)(now - ble_config_deadline_ms) >= 0)
         {
-            if (ble_config_state == BLE_CONFIG_WAIT_COMMAND_MODE &&
-                !ble_config_late_attempt)
+            if (ble_config_state == BLE_CONFIG_WAIT_COMMAND_MODE)
             {
-                ble_config_state = BLE_CONFIG_WAIT_RETRY;
+                board_uart_write("BlueSMiRF: no OK response to $$$; stopping AT setup and using the module's current mode.\n");
+                ble_config_fallback_to_current_mode();
             }
             else
             {
+                board_uart_write("BlueSMiRF: AT configuration command timed out.\n");
                 ble_config_fail();
             }
         }
@@ -964,7 +1002,10 @@ void board_uart_write_char(char value)
     uart_tx_char(value);
     if (ble_ready)
     {
-        ble_uart_tx_char(value);
+        if (!ble_uart_tx_char(value))
+        {
+            ble_config_fail();
+        }
     }
     lcd_accept_char(value);
     lcd_refresh();
@@ -979,13 +1020,19 @@ void board_uart_write(const char *text)
             uart_tx_char('\r');
             if (ble_ready)
             {
-                ble_uart_tx_char('\r');
+                if (!ble_uart_tx_char('\r'))
+                {
+                    ble_config_fail();
+                }
             }
         }
         uart_tx_char(*text);
         if (ble_ready)
         {
-            ble_uart_tx_char(*text);
+            if (!ble_uart_tx_char(*text))
+            {
+                ble_config_fail();
+            }
         }
         lcd_accept_char(*text++);
     }

@@ -78,6 +78,8 @@ and strong sunlight can still hide obstacles.
    On the 4x4 keypad, **A** prints the same status, **B** starts IMU
    calibration (and advances/finishes compass calibration), **C** starts keypad
    waypoint entry, and **D** starts navigation when not entering coordinates.
+   The `CALIBRATE` and `START` commands perform the same actions as **B** and
+   **D**, respectively; they are accepted from the USB serial terminal and BLE.
    Press **1** outside coordinate entry to stop navigation. Enter latitude
    using digits, `*` for the decimal point, and **D** to toggle the sign; press
    `#` to accept it. Enter longitude the same way and press `#` to save the
@@ -143,22 +145,42 @@ Connect the BlueSMiRF v2 UART pins as shown above and use the iPhone app
 **BLE Controller – Arduino ESP32** to scan for the BlueSMiRF and connect. The
 firmware configures the module for BLE with `AT-BluetoothType=1`, saves the
 setting, and shortens its command-mode delay for later starts. The module
-blocks AT command mode for 60 seconds after a factory reset, so initial
-configuration can take up to a minute; the USB serial terminal remains usable
-during setup. After configuration, BLE is ready shortly after power-up.
+blocks AT command mode for 60 seconds after power-on by default, so configuring
+a factory-default module can take just over a minute; the USB serial terminal
+remains usable during setup. The BLE command interface becomes active after
+setup succeeds, or after the initial AT attempt falls back to the module's
+current mode. During first-time setup, the USB serial terminal reports module
+replies or AT-command timeouts. The firmware makes one `$$$` attempt after
+the 60-second lockout and does not retry if there is no `OK`; it then uses the
+module's current mode and enables BLE command handling. Resend any command
+entered during setup. If BLE commands still do not work, check crossed TX/RX
+wires, common ground, and 115200 baud. If those are correct, the BlueSMiRF may
+be stuck in its bootloader; upload the BlueSMiRF v2 application firmware, then
+power-cycle it and retry BLE setup.
+
+BLE does not use classic Bluetooth pairing; SparkFun documents pairing as
+available only in SPP mode. In the iPhone app, use its BLE scan/connect flow
+instead of the iOS Bluetooth Settings pairing screen or the BlueSMiRF's
+pairing-button procedure. See the [BlueSMiRF v2 AT command guide](https://docs.sparkfun.com/SparkFun_BlueSMiRF-v2/at_commands/)
+for protocol details.
 
 The app's custom buttons can send the same commands as the USB serial terminal.
 Commands can end with a newline or be sent as a complete BLE write. For
-example, configure buttons to send `FORWARD`, `REVERSE`, `LEFT`, `RIGHT`, and
-`STOP`. The direction commands default to 100%; an optional percentage can
-limit speed, such as `FORWARD 35`. `DRIVE <left>,<right>` provides independent
-signed control for both motors, e.g. `DRIVE 100,-100`. Motor commands are
-accepted only while navigation is idle, honor the TEST-mode speed limit, and
-remain active until another drive command or `STOP`; provide a STOP button in
-the app. `STOP` aborts navigation and neutralizes both motors. All existing
-terminal commands (`ADD`, `LIST`, `STATUS`, `GUIDE`, `SCAN`, `CLEAR`, `STOP`,
-`TEST [CAL]`, `ACK`, `TEST OFF`, and `HELP`) are also accepted over BLE, with
-their output returned to the app and USB terminal.
+example, configure buttons to send `FORWARD`, `REVERSE`, `LEFT`, `RIGHT`,
+`FASTER`, `SLOWER`, `CALIBRATE`, `START`, and `STOP`. `CALIBRATE` follows
+keypad **B**'s staged IMU calibration flow, and `START` follows keypad **D**'s
+navigation start checks. The direction commands default to 100%; an
+optional percentage can limit speed, such as `FORWARD 50`. `FASTER` and
+`SLOWER` adjust the active manual command's nonzero motor speeds by 5
+percentage points, up to 100% or down to 0%. At 0%, send a direction or `DRIVE`
+command again before increasing speed. `DRIVE <left>,<right>` provides
+independent signed control for both motors, e.g. `DRIVE 100,-100`. Motor
+commands are accepted only while navigation is idle, honor the TEST-mode speed
+limit, and remain active until another drive command or `STOP`; provide a STOP
+button in the app. `STOP` aborts navigation and neutralizes both motors. All
+existing terminal commands (`ADD`, `LIST`, `STATUS`, `GUIDE`, `SCAN`, `CLEAR`,
+`STOP`, `START`, `CALIBRATE`, `TEST [CAL]`, `ACK`, `TEST OFF`, and `HELP`) are
+also accepted over BLE, with their output returned to the app and USB terminal.
 
 The BLE connection uses the BlueSMiRF v2's UART bridge, not the board's CN1
 virtual COM port. Do not connect its UART pins to PD8/PD9.
