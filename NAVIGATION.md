@@ -80,8 +80,8 @@ while navigation is idle:
 | --- | ---: | ---: |
 | `FORWARD [percent]` | `+percent` | `+percent` |
 | `REVERSE [percent]` | `-percent` | `-percent` |
-| `LEFT [percent]` | `-percent` | `+percent` |
-| `RIGHT [percent]` | `+percent` | `-percent` |
+| `LEFT [percent]` while neutral | `-percent` | `+percent` |
+| `RIGHT [percent]` while neutral | `+percent` | `-percent` |
 | `DRIVE <left>,<right>` | Signed value -100..100 | Signed value -100..100 |
 
 Omitted direction-command percentages default to 100. A remote motor command
@@ -95,6 +95,21 @@ or waypoint entry is active, and they continue to honor the 10% TEST-mode
 limit. `STOP` immediately neutralizes the motors and returns navigation to
 idle. If speed is reduced to 0%, send a direction or `DRIVE` command again
 before increasing speed.
+
+Straight `FORWARD`, `REVERSE`, equal-wheel `DRIVE`, and straight physical
+button input capture the current compass heading and hold it while driving.
+Every 20 ms, the controller applies a proportional left/right speed
+differential (`0.8` percentage points per degree of heading error), capped at
+20 points and further limited so it cannot reverse either commanded motor.
+Heading correction is suspended when the compass reading is unavailable or
+older than one second; the requested motor speeds continue open loop.
+
+While a remote forward/reverse command is active, `LEFT` and `RIGHT` change
+the held compass target by 5 degrees counterclockwise or clockwise,
+respectively, while retaining the current drive speed. The optional percentage
+on those commands is only used for pivot speed while neutral. If the motors
+are neutral, `LEFT` and `RIGHT` pivot in place at the selected percentage
+(default 100%) until another command is issued.
 
 `CALIBRATE` starts or advances the staged IMU calibration just like keypad
 **B**: keep the rover still for the stationary capture, press/send it again

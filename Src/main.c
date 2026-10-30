@@ -26,6 +26,9 @@
 #define IMU_CAL_HOLD_MS         3000U
 #define IMU_CAL_SAMPLE_MS       20U
 #define IMU_CAL_LED_PERIOD_MS   250U
+#define MANUAL_HEADING_STEP_DEG 5.0
+#define MANUAL_HEADING_GAIN     0.8
+#define MANUAL_HEADING_MAX_CORRECTION 20
 #define MAX_LINE_LENGTH        112U
 #define BLE_COMMAND_IDLE_MS     100U
 
@@ -112,6 +115,11 @@ static bool ble_ready_reported;
 static bool remote_drive_active;
 static int16_t remote_left_percent;
 static int16_t remote_right_percent;
+static bool manual_heading_hold;
+static double manual_heading_target_deg;
+static bool manual_buttons_active;
+static int16_t manual_buttons_left;
+static int16_t manual_buttons_right;
 static bool sensors_available;
 static imu_calibration_mode_t imu_calibration_mode;
 static bool imu_calibration_complete;
@@ -125,6 +133,7 @@ static void keypad_calibration_action(void);
 static void navigation_start(void);
 static bool process_manual_drive_command(char *line);
 static void poll_ble_commands(void);
+static void manual_heading_capture(void);
 
 /* Central predicates keep start interlocks and status indicators consistent. */
 static bool imu_calibration_is_complete(void)
@@ -521,6 +530,7 @@ static void stop_navigation(void)
 {
     board_motors_stop();
     remote_drive_active = false;
+    manual_heading_hold = false;
     nav_state = NAV_READY;
     waypoint_entry_mode = WAYPOINT_ENTRY_IDLE;
     sensor_recovery_failure = SENSOR_FAILURE_NONE;
@@ -542,6 +552,7 @@ static void start_test_mode(bool simulate_calibration)
     test_mode_state = TEST_MODE_WAIT_POSITION;
     test_calibration_override = simulate_calibration;
     remote_drive_active = false;
+    manual_heading_hold = false;
     gps.fix_valid = false;
     board_motors_set_speed_limit(10);
     board_motors_stop();
@@ -598,6 +609,7 @@ static void stop_test_mode(void)
     test_mode_state = TEST_MODE_OFF;
     test_calibration_override = false;
     remote_drive_active = false;
+    manual_heading_hold = false;
     gps.fix_valid = false;
     board_motors_set_speed_limit(100);
     board_motors_stop();
@@ -813,6 +825,7 @@ static void process_command(char *line)
         current_waypoint = 0U;
         nav_state = NAV_READY;
         remote_drive_active = false;
+        manual_heading_hold = false;
         sensor_recovery_failure = SENSOR_FAILURE_NONE;
         board_motors_stop();
         board_uart_write("Waypoint list cleared.\n");
@@ -823,6 +836,7 @@ static void process_command(char *line)
         board_uart_write("DRIVE <left>,<right> | FORWARD [0-100] | REVERSE [0-100]\n");
         board_uart_write("LEFT [0-100] | RIGHT [0-100] | SCAN | CLEAR | STOP | HELP\n");
         board_uart_write("FASTER / SLOWER adjusts active manual drive by 5%.\n");
+        board_uart_write("Forward/reverse holds heading; moving LEFT/RIGHT turns 5 deg.\n");
         board_uart_write("CALIBRATE maps to keypad B; START maps to keypad D.\n");
         board_uart_write("BLE buttons: F/B/L/R drive; S stops navigation.\n");
         board_uart_write("B1 or keypad D starts route; hold B1 or keypad B calibrates.\n");
@@ -956,7 +970,7 @@ static bool parse_drive_pair(char *arguments, int16_t *left, int16_t *right)
     return true;
 }
 
-static bool request_manual_drive(int16_t left, int16_t right)
+static bool manual_drive_allowed(void)
 {
     if ((nav_state != NAV_READY) ||
         (imu_calibration_mode != IMU_CAL_IDLE) ||
@@ -967,11 +981,138 @@ static bool request_manual_drive(int16_t left, int16_t right)
         board_uart_write("Manual drive requires idle navigation and completed setup.\n");
         return false;
     }
+    return true;
+}
+
+static bool request_manual_drive(int16_t left, int16_t right)
+{
+    if (!manual_drive_allowed())
+    {
+        return false;
+    }
     remote_left_percent = left;
     remote_right_percent = right;
     remote_drive_active = true;
     board_motors_set(left, right);
     return true;
+}
+
+static bool manual_heading_is_fresh(uint32_t now)
+{
+    return compass_heading_valid &&
+           ((uint32_t)(now - last_heading_ms) <= HEADING_TIMEOUT_MS);
+}
+
+static void manual_heading_capture(void)
+{
+    if (manual_heading_is_fresh(board_millis()))
+    {
+        manual_heading_target_deg = compass_heading_deg;
+        manual_heading_hold = true;
+    }
+    else
+    {
+        manual_heading_hold = false;
+        board_uart_write("Compass heading unavailable; manual drive is open loop.\n");
+    }
+}
+
+static bool manual_drive_is_translating(void)
+{
+    int16_t left = remote_drive_active ? remote_left_percent :
+                   (manual_buttons_active ? manual_buttons_left : 0);
+    int16_t right = remote_drive_active ? remote_right_percent :
+                    (manual_buttons_active ? manual_buttons_right : 0);
+
+    return (left != 0) && (right != 0) &&
+           (((left > 0) && (right > 0)) ||
+            ((left < 0) && (right < 0)));
+}
+
+static bool manual_heading_step(int direction)
+{
+    uint32_t now = board_millis();
+
+    if (!manual_heading_is_fresh(now))
+    {
+        manual_heading_hold = false;
+        board_uart_write("Compass heading unavailable; cannot apply a 5-degree turn.\n");
+        return false;
+    }
+    if (!manual_heading_hold)
+    {
+        manual_heading_target_deg = compass_heading_deg;
+        manual_heading_hold = true;
+    }
+    manual_heading_target_deg +=
+        (direction > 0) ? MANUAL_HEADING_STEP_DEG : -MANUAL_HEADING_STEP_DEG;
+    if (manual_heading_target_deg >= 360.0)
+    {
+        manual_heading_target_deg -= 360.0;
+    }
+    else if (manual_heading_target_deg < 0.0)
+    {
+        manual_heading_target_deg += 360.0;
+    }
+    return true;
+}
+
+static int16_t clamp_motor_percent(int16_t value)
+{
+    if (value > 100)
+    {
+        return 100;
+    }
+    if (value < -100)
+    {
+        return -100;
+    }
+    return value;
+}
+
+static void manual_heading_set_motors(int16_t left, int16_t right)
+{
+    int16_t correction = 0;
+    int16_t maximum_correction;
+    int16_t left_magnitude;
+    int16_t right_magnitude;
+    double heading_error;
+
+    if (manual_heading_hold && manual_heading_is_fresh(board_millis()) &&
+        (left != 0) && (right != 0) &&
+        (((left > 0) && (right > 0)) || ((left < 0) && (right < 0))))
+    {
+        heading_error = navigation_heading_error_deg(
+            manual_heading_target_deg, compass_heading_deg);
+        correction = (int16_t)(heading_error * MANUAL_HEADING_GAIN);
+        if (correction > MANUAL_HEADING_MAX_CORRECTION)
+        {
+            correction = MANUAL_HEADING_MAX_CORRECTION;
+        }
+        else if (correction < -MANUAL_HEADING_MAX_CORRECTION)
+        {
+            correction = -MANUAL_HEADING_MAX_CORRECTION;
+        }
+
+        left_magnitude = (left < 0) ? (int16_t)-left : left;
+        right_magnitude = (right < 0) ? (int16_t)-right : right;
+        maximum_correction = (left_magnitude < right_magnitude) ?
+                             left_magnitude : right_magnitude;
+        if (correction > maximum_correction)
+        {
+            correction = maximum_correction;
+        }
+        else if (correction < -maximum_correction)
+        {
+            correction = (int16_t)-maximum_correction;
+        }
+        if (left < 0)
+        {
+            correction = (int16_t)-correction;
+        }
+    }
+    board_motors_set(clamp_motor_percent((int16_t)(left + correction)),
+                     clamp_motor_percent((int16_t)(right - correction)));
 }
 
 static int16_t adjust_drive_speed(int16_t value, bool increase)
@@ -999,6 +1140,8 @@ static bool process_manual_drive_command(char *line)
 {
     const char *arguments = NULL;
     bool increase_speed;
+    bool moving_forward_or_reverse;
+    int turn_direction = 0;
     int16_t speed;
     int16_t left;
     int16_t right;
@@ -1053,6 +1196,7 @@ static bool process_manual_drive_command(char *line)
     else if ((strcmp(line, "LEFT") == 0) ||
              (strncmp(line, "LEFT ", 5U) == 0) || (strcmp(line, "L") == 0))
     {
+        turn_direction = -1;
         arguments = (strcmp(line, "LEFT") == 0 || strcmp(line, "L") == 0)
                         ? "" : line + 5U;
         if (!parse_drive_speed(arguments, &speed))
@@ -1066,6 +1210,7 @@ static bool process_manual_drive_command(char *line)
     else if ((strcmp(line, "RIGHT") == 0) ||
              (strncmp(line, "RIGHT ", 6U) == 0) || (strcmp(line, "R") == 0))
     {
+        turn_direction = 1;
         arguments = (strcmp(line, "RIGHT") == 0 || strcmp(line, "R") == 0)
                         ? "" : line + 6U;
         if (!parse_drive_speed(arguments, &speed))
@@ -1087,6 +1232,46 @@ static bool process_manual_drive_command(char *line)
     else
     {
         return false;
+    }
+
+    if (turn_direction != 0)
+    {
+        moving_forward_or_reverse = manual_drive_is_translating();
+        if (moving_forward_or_reverse)
+        {
+            if (!manual_drive_allowed())
+            {
+                return true;
+            }
+            if (manual_heading_step(turn_direction))
+            {
+                char output[72];
+                (void)snprintf(output, sizeof(output),
+                               "Manual heading target: %.1f degrees.\n",
+                               manual_heading_target_deg);
+                board_uart_write(output);
+            }
+            return true;
+        }
+        manual_heading_hold = false;
+    }
+    else if (((strcmp(line, "FORWARD") == 0) ||
+              (strncmp(line, "FORWARD ", 8U) == 0) ||
+              (strcmp(line, "F") == 0) ||
+              (strcmp(line, "REVERSE") == 0) ||
+              (strncmp(line, "REVERSE ", 8U) == 0) ||
+              (strcmp(line, "B") == 0)) && (speed > 0))
+    {
+        manual_heading_capture();
+    }
+    else if ((strncmp(line, "DRIVE ", 6U) == 0) &&
+             (left != 0) && (left == right))
+    {
+        manual_heading_capture();
+    }
+    else
+    {
+        manual_heading_hold = false;
     }
 
     if (request_manual_drive(left, right))
@@ -1203,6 +1388,7 @@ static void navigation_start(void)
     }
     board_motors_stop();
     remote_drive_active = false;
+    manual_heading_hold = false;
     current_waypoint = 0U;
     nav_state = NAV_RUNNING;
     obstacle_clear_since_ms = 0U;
@@ -1233,6 +1419,8 @@ static void start_imu_calibration(void)
     }
     board_motors_stop();
     remote_drive_active = false;
+    manual_heading_hold = false;
+    manual_buttons_active = false;
     imu_calibration_mode = IMU_CAL_STATIONARY;
     imu_calibration_complete = false;
     last_imu_cal_sample_ms = board_millis();
@@ -1473,6 +1661,7 @@ static void pause_for_sensor_recovery(navigation_sensor_failure_t failure,
 static void manual_drive(void)
 {
     bool pressed[4];
+    bool any_pressed;
     int16_t left = 0;
     int16_t right = 0;
 
@@ -1485,16 +1674,43 @@ static void manual_drive(void)
     {
         right = pressed[2] ? 100 : -100;
     }
-    if (pressed[0] || pressed[1] || pressed[2] || pressed[3])
+    any_pressed = pressed[0] || pressed[1] || pressed[2] || pressed[3];
+    if (any_pressed)
     {
         remote_drive_active = false;
+        if ((left != 0) && (left == right))
+        {
+            if (!manual_buttons_active ||
+                (left != manual_buttons_left) ||
+                (right != manual_buttons_right))
+            {
+                manual_heading_capture();
+            }
+        }
+        else
+        {
+            manual_heading_hold = false;
+        }
+        manual_buttons_active = true;
+        manual_buttons_left = left;
+        manual_buttons_right = right;
+    }
+    else
+    {
+        manual_buttons_active = false;
+        if (!remote_drive_active)
+        {
+            manual_heading_hold = false;
+        }
     }
     if (remote_drive_active)
     {
-        board_motors_set(remote_left_percent, remote_right_percent);
-        return;
+        manual_heading_set_motors(remote_left_percent, remote_right_percent);
     }
-    board_motors_set(left, right);
+    else
+    {
+        manual_heading_set_motors(left, right);
+    }
 }
 
 /* Navigation validates freshness, applies obstacle/recovery states, advances

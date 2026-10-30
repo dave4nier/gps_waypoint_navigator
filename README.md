@@ -182,6 +182,15 @@ existing terminal commands (`ADD`, `LIST`, `STATUS`, `GUIDE`, `SCAN`, `CLEAR`,
 `STOP`, `START`, `CALIBRATE`, `TEST [CAL]`, `ACK`, `TEST OFF`, and `HELP`) are
 also accepted over BLE, with their output returned to the app and USB terminal.
 
+Straight `FORWARD`, `REVERSE`, equal-wheel `DRIVE`, and straight physical
+button commands hold the compass heading measured when the command begins.
+The controller adjusts the left/right motor speeds to correct drift, up to a
+20-point differential; if the compass heading is unavailable or stale, it
+continues open loop. While a forward/reverse command is active, `LEFT` or
+`RIGHT` changes the held heading by 5 degrees and keeps the current drive
+speed. At neutral, `LEFT` and `RIGHT` retain their in-place pivot behavior;
+their optional percentage sets pivot speed.
+
 The BLE connection uses the BlueSMiRF v2's UART bridge, not the board's CN1
 virtual COM port. Do not connect its UART pins to PD8/PD9.
 
